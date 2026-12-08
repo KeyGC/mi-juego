@@ -19,3 +19,8 @@
 - Hacer solo lo que se pide. No refactorizar archivos no mencionados.
 - Entregar archivos completos, no fragmentos.
 - Explicar en maximo 3 lineas que se cambio.
+## Juego: Tortuga Errante
+- Lee docs/GDD.md antes de crear funciones nuevas. No agregar nada que sea pay-to-win.
+- Las constantes van en src/shared/GameConfig.luau.
+- PlotService.GetPlot(player) devuelve la parcela (Model) del jugador. Los objetos del jugador van en plot.Objects.
+- DataService.GetData(player) y DataService.AddCoins(player, n) manejan los datos y las monedas.
