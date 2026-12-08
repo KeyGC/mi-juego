@@ -24,3 +24,15 @@
 - Las constantes van en src/shared/GameConfig.luau.
 - PlotService.GetPlot(player) devuelve la parcela (Model) del jugador. Los objetos del jugador van en plot.Objects.
 - DataService.GetData(player) y DataService.AddCoins(player, n) manejan los datos y las monedas.
+## Flujo de trabajo con issues
+- Trabajar SOLO en la issue asignada. Una rama y un PR por issue: agent/Txx-nombre.
+- Solo editar los archivos listados en la issue. Si necesitas otro, detente y comentalo en la issue.
+- Antes del commit: stylua src. Entregar archivos completos.
+- No mergear tu propio PR. Lo revisa y prueba el humano en Studio.
+
+## Dueno de cada archivo compartido (nadie mas lo edita)
+- src/shared/Remotes.luau -> T03
+- src/shared/CropConfig.luau -> T02
+- src/shared/Types.luau y DataService.luau -> T01 (luego T09)
+- src/shared/GameConfig.luau -> T04 (luego T10)
+- src/client/init.client.luau -> T03
