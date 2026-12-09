@@ -36,3 +36,7 @@
 - src/shared/Types.luau y DataService.luau -> T01 (luego T09)
 - src/shared/GameConfig.luau -> T04 (luego T10)
 - src/client/init.client.luau -> T03
+## Verificacion sin Studio
+- Los agentes no pueden probar en Studio. Antes de entregar, revisa que cada propiedad, metodo o evento de Roblox que uses exista con ese nombre exacto (ejemplo: KeyboardKeyCode, no KeyboardCode).
+- Los Services se inicializan en un orden no garantizado: crear cosas que dependen de otro Service en Start(), no en Init().
+- Al terminar, escribe en el PR que debe probar el humano en Studio.
