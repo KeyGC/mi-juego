@@ -9,4 +9,7 @@ return {
 		Radius = 90, -- distancia al centro
 		Height = 1, -- grosor de la parcela
 	},
+	Turtle = {
+		FoodPerBiome = 200, -- comida total del servidor para pasar de bioma
+	},
 }
