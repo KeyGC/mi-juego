@@ -1,5 +1,6 @@
 --!strict
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Workspace = game:GetService("Workspace")
 
 local Shared = ReplicatedStorage:WaitForChild("Shared")
 local CropConfig = require(Shared:WaitForChild("CropConfig"))
@@ -77,6 +78,20 @@ local function getPlant(slot: BasePart): BasePart?
 	return nil
 end
 
+-- Deja la parcela lista para un nuevo dueno: slots completos y sin plantas
+local function resetPlot(plot: Model)
+	local objects = ensureSlots(plot)
+	if not objects then
+		return
+	end
+	for _, slot in objects:GetChildren() do
+		local plant = slot:FindFirstChild("CropPlant")
+		if plant then
+			plant:Destroy()
+		end
+	end
+end
+
 local function plantSeed(player: Player, cropId: any, slotIndex: any)
 	if type(cropId) ~= "string" or type(slotIndex) ~= "number" then
 		return
@@ -143,6 +158,24 @@ end
 function PlantingService.Start()
 	Remotes.PlantSeed.OnServerEvent:Connect(plantSeed)
 	Remotes.HarvestCrop.OnServerEvent:Connect(harvestCrop)
+
+	local plotsFolder = Workspace:WaitForChild("Plots", 10)
+	if not plotsFolder then
+		warn("[PlantingService] No se encontro Workspace.Plots")
+		return
+	end
+
+	for _, child in plotsFolder:GetChildren() do
+		if child:IsA("Model") then
+			local plot = child
+			ensureSlots(plot)
+			plot:GetAttributeChangedSignal("OwnerUserId"):Connect(function()
+				-- defer: se ejecuta despues de que PlotService termine de limpiar la parcela
+				task.defer(resetPlot, plot)
+			end)
+		end
+	end
+	print("[PlantingService] Slots creados")
 end
 
 return PlantingService
