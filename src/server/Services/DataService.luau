@@ -3,7 +3,10 @@ local DataStoreService = game:GetService("DataStoreService")
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
-local Types = require(ReplicatedStorage:WaitForChild("Shared"):WaitForChild("Types"))
+local Shared = ReplicatedStorage:WaitForChild("Shared")
+local Types = require(Shared:WaitForChild("Types"))
+local CropConfig = require(Shared:WaitForChild("CropConfig"))
+local Remotes = require(Shared:WaitForChild("Remotes"))
 
 local STORE_NAME = "PlayerData_v1"
 local AUTOSAVE_INTERVAL = 60
@@ -12,11 +15,62 @@ local MAX_RETRIES = 3
 local store = DataStoreService:GetDataStore(STORE_NAME)
 local cache: { [Player]: Types.PlayerData } = {}
 local loaded: { [Player]: boolean } = {}
+local statsChanged = Remotes.StatsChanged
 
 local DataService = {}
 
+local function isValidAmount(amount: number): boolean
+	return amount == amount and amount >= 0 and amount < math.huge
+end
+
+local function copyCropAmounts(value: any): Types.CropAmounts
+	local amounts: Types.CropAmounts = {}
+	if type(value) ~= "table" then
+		return amounts
+	end
+
+	for cropId, amount in value do
+		if type(cropId) == "string" and type(amount) == "number" and isValidAmount(amount) then
+			amounts[cropId] = amount
+		end
+	end
+	return amounts
+end
+
 local function defaultData(): Types.PlayerData
-	return { Coins = 0 }
+	local firstCrop = CropConfig.GetAll()[1]
+	local seeds: Types.CropAmounts = {}
+	if firstCrop then
+		seeds[firstCrop.Id] = 5
+	end
+
+	return {
+		Coins = 0,
+		Seeds = seeds,
+		Harvest = {},
+		TurtleDonated = 0,
+	}
+end
+
+local function normalizeData(result: any): Types.PlayerData
+	local data = defaultData()
+	if type(result) ~= "table" then
+		return data
+	end
+
+	if type(result.Coins) == "number" and isValidAmount(result.Coins) then
+		data.Coins = result.Coins
+	end
+	if type(result.Seeds) == "table" then
+		data.Seeds = copyCropAmounts(result.Seeds)
+	end
+	if type(result.Harvest) == "table" then
+		data.Harvest = copyCropAmounts(result.Harvest)
+	end
+	if type(result.TurtleDonated) == "number" and isValidAmount(result.TurtleDonated) then
+		data.TurtleDonated = result.TurtleDonated
+	end
+	return data
 end
 
 local function withRetries(fn: () -> any): (boolean, any)
@@ -36,6 +90,10 @@ local function keyFor(player: Player): string
 	return "Player_" .. player.UserId
 end
 
+local function fireStatsChanged(player: Player, data: Types.PlayerData)
+	statsChanged:FireClient(player, data.Coins, table.clone(data.Seeds), table.clone(data.Harvest))
+end
+
 local function createLeaderstats(player: Player, data: Types.PlayerData)
 	local folder = Instance.new("Folder")
 	folder.Name = "leaderstats"
@@ -46,6 +104,14 @@ local function createLeaderstats(player: Player, data: Types.PlayerData)
 	coins.Parent = folder
 
 	folder.Parent = player
+end
+
+local function updateLeaderstats(player: Player, data: Types.PlayerData)
+	local leaderstats = player:FindFirstChild("leaderstats")
+	local coinsValue = leaderstats and leaderstats:FindFirstChild("Coins")
+	if coinsValue and coinsValue:IsA("IntValue") then
+		coinsValue.Value = data.Coins
+	end
 end
 
 local function loadData(player: Player)
@@ -64,14 +130,11 @@ local function loadData(player: Player)
 		return
 	end
 
-	local data = defaultData()
-	if type(result) == "table" and type(result.Coins) == "number" then
-		data.Coins = result.Coins
-	end
-
+	local data = normalizeData(result)
 	cache[player] = data
 	loaded[player] = true
 	createLeaderstats(player, data)
+	fireStatsChanged(player, data)
 	print("[DataService] Datos cargados de " .. player.Name .. " | Coins = " .. data.Coins)
 end
 
@@ -111,17 +174,79 @@ function DataService.GetData(player: Player): Types.PlayerData?
 end
 
 function DataService.AddCoins(player: Player, amount: number)
+	if not isValidAmount(amount) then
+		return
+	end
 	local data = DataService.GetData(player)
 	if not data then
 		return
 	end
 	data.Coins += amount
+	updateLeaderstats(player, data)
+	fireStatsChanged(player, data)
+end
 
-	local leaderstats = player:FindFirstChild("leaderstats")
-	local coinsValue = leaderstats and leaderstats:FindFirstChild("Coins")
-	if coinsValue and coinsValue:IsA("IntValue") then
-		coinsValue.Value = data.Coins
+function DataService.AddSeeds(player: Player, cropId: string, amount: number)
+	local data = DataService.GetData(player)
+	if not data or not CropConfig.GetCrop(cropId) or not isValidAmount(amount) then
+		return
 	end
+	data.Seeds[cropId] = (data.Seeds[cropId] or 0) + amount
+	fireStatsChanged(player, data)
+end
+
+function DataService.AddHarvest(player: Player, cropId: string, amount: number)
+	local data = DataService.GetData(player)
+	if not data or not CropConfig.GetCrop(cropId) or not isValidAmount(amount) then
+		return
+	end
+	data.Harvest[cropId] = (data.Harvest[cropId] or 0) + amount
+	fireStatsChanged(player, data)
+end
+
+function DataService.TryTakeSeed(player: Player, cropId: string): boolean
+	local data = DataService.GetData(player)
+	if not data or not CropConfig.GetCrop(cropId) then
+		return false
+	end
+	local count = data.Seeds[cropId] or 0
+	if count < 1 then
+		return false
+	end
+	data.Seeds[cropId] = count - 1
+	fireStatsChanged(player, data)
+	return true
+end
+
+function DataService.TakeAllHarvest(player: Player): Types.CropAmounts
+	local data = DataService.GetData(player)
+	if not data then
+		return {}
+	end
+	local harvest = table.clone(data.Harvest)
+	data.Harvest = {}
+	fireStatsChanged(player, data)
+	return harvest
+end
+
+function DataService.TrySpendCoins(player: Player, amount: number): boolean
+	local data = DataService.GetData(player)
+	if not data or not isValidAmount(amount) or data.Coins < amount then
+		return false
+	end
+	data.Coins -= amount
+	updateLeaderstats(player, data)
+	fireStatsChanged(player, data)
+	return true
+end
+
+function DataService.AddTurtleDonated(player: Player, amount: number)
+	local data = DataService.GetData(player)
+	if not data or not isValidAmount(amount) then
+		return
+	end
+	data.TurtleDonated += amount
+	fireStatsChanged(player, data)
 end
 
 function DataService.Init()
