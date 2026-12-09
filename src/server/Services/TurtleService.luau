@@ -6,6 +6,7 @@ local Shared = ReplicatedStorage:WaitForChild("Shared")
 local CropConfig = require(Shared:WaitForChild("CropConfig"))
 local GameConfig = require(Shared:WaitForChild("GameConfig"))
 local Remotes = require(Shared:WaitForChild("Remotes"))
+local RateLimiter = require(script.Parent.Parent:WaitForChild("RateLimiter"))
 local DataService = require(script.Parent:WaitForChild("DataService"))
 
 local GOAL = GameConfig.Turtle.FoodPerBiome
@@ -74,6 +75,9 @@ end
 
 function TurtleService.Start()
 	Remotes.DonateToTurtle.OnServerEvent:Connect(function(player: Player)
+		if not RateLimiter.Check(player, "DonateToTurtle", 3) then
+			return
+		end
 		TurtleService.DonateToTurtle(player)
 	end)
 	Players.PlayerAdded:Connect(onPlayerAdded)

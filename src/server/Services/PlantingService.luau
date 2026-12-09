@@ -9,6 +9,7 @@ local Remotes = require(Shared:WaitForChild("Remotes"))
 
 local Server = script.Parent.Parent
 local Services = Server:WaitForChild("Services")
+local RateLimiter = require(Server:WaitForChild("RateLimiter"))
 local PlotService = require(Services:WaitForChild("PlotService"))
 local DataService = require(Services:WaitForChild("DataService"))
 
@@ -169,10 +170,13 @@ local function resetPlot(plot: Model)
 end
 
 local function plantSeed(player: Player, cropId: any, slotIndex: any)
-	if restoring[player] then
+	if type(cropId) ~= "string" or type(slotIndex) ~= "number" then
 		return
 	end
-	if type(cropId) ~= "string" or type(slotIndex) ~= "number" then
+	if not RateLimiter.Check(player, "PlantSeed", 10) then
+		return
+	end
+	if restoring[player] then
 		return
 	end
 	local crop = CropConfig.GetCrop(cropId)
@@ -195,10 +199,13 @@ local function plantSeed(player: Player, cropId: any, slotIndex: any)
 end
 
 local function harvestCrop(player: Player, slotIndex: any)
-	if restoring[player] then
+	if type(slotIndex) ~= "number" then
 		return
 	end
-	if type(slotIndex) ~= "number" then
+	if not RateLimiter.Check(player, "HarvestCrop", 10) then
+		return
+	end
+	if restoring[player] then
 		return
 	end
 	local plot = getOwnedPlot(player)

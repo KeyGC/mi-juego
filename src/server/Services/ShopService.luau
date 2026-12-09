@@ -4,6 +4,7 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local Shared = ReplicatedStorage:WaitForChild("Shared")
 local CropConfig = require(Shared:WaitForChild("CropConfig"))
 local Remotes = require(Shared:WaitForChild("Remotes"))
+local RateLimiter = require(script.Parent.Parent:WaitForChild("RateLimiter"))
 local DataService = require(script.Parent:WaitForChild("DataService"))
 
 local MAX_BUY_AMOUNT = 50
@@ -57,9 +58,18 @@ end
 
 function ShopService.Start()
 	Remotes.BuySeed.OnServerEvent:Connect(function(player: Player, cropId: any, amount: any)
+		if type(cropId) ~= "string" or type(amount) ~= "number" then
+			return
+		end
+		if not RateLimiter.Check(player, "BuySeed", 5) then
+			return
+		end
 		ShopService.BuySeed(player, cropId, amount)
 	end)
 	Remotes.SellHarvest.OnServerEvent:Connect(function(player: Player)
+		if not RateLimiter.Check(player, "SellHarvest", 3) then
+			return
+		end
 		ShopService.SellHarvest(player)
 	end)
 end
