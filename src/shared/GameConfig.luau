@@ -4,6 +4,7 @@
 return {
 	Plots = {
 		Count = 12, -- maximo de jugadores con parcela por servidor
+		SlotsPerSide = 4,
 		Size = 40, -- lado de cada parcela (studs)
 		Radius = 90, -- distancia al centro
 		Height = 1, -- grosor de la parcela
