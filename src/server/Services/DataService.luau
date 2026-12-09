@@ -49,7 +49,36 @@ local function defaultData(): Types.PlayerData
 		Seeds = seeds,
 		Harvest = {},
 		TurtleDonated = 0,
+		Plants = {},
 	}
+end
+
+local function copyPlants(value: any): { [string]: Types.PlantData }
+	local plants: { [string]: Types.PlantData } = {}
+	if type(value) ~= "table" then
+		return plants
+	end
+
+	for slotIndex, plant in value do
+		local index = tonumber(slotIndex)
+		if
+			type(slotIndex) == "string"
+			and index ~= nil
+			and index >= 1
+			and index % 1 == 0
+			and type(plant) == "table"
+			and type(plant.CropId) == "string"
+			and CropConfig.GetCrop(plant.CropId) ~= nil
+			and type(plant.PlantedAt) == "number"
+			and isValidAmount(plant.PlantedAt)
+		then
+			plants[slotIndex] = {
+				CropId = plant.CropId,
+				PlantedAt = plant.PlantedAt,
+			}
+		end
+	end
+	return plants
 end
 
 local function normalizeData(result: any): Types.PlayerData
@@ -70,6 +99,7 @@ local function normalizeData(result: any): Types.PlayerData
 	if type(result.TurtleDonated) == "number" and isValidAmount(result.TurtleDonated) then
 		data.TurtleDonated = result.TurtleDonated
 	end
+	data.Plants = copyPlants(result.Plants)
 	return data
 end
 
@@ -247,6 +277,28 @@ function DataService.AddTurtleDonated(player: Player, amount: number)
 	end
 	data.TurtleDonated += amount
 	fireStatsChanged(player, data)
+end
+
+function DataService.SetPlant(player: Player, slotIndex: number, cropId: string, plantedAt: number)
+	local data = DataService.GetData(player)
+	if
+		not data
+		or slotIndex < 1
+		or slotIndex % 1 ~= 0
+		or not CropConfig.GetCrop(cropId)
+		or not isValidAmount(plantedAt)
+	then
+		return
+	end
+	data.Plants[tostring(slotIndex)] = { CropId = cropId, PlantedAt = plantedAt }
+end
+
+function DataService.ClearPlant(player: Player, slotIndex: number)
+	local data = DataService.GetData(player)
+	if not data or slotIndex < 1 or slotIndex % 1 ~= 0 then
+		return
+	end
+	data.Plants[tostring(slotIndex)] = nil
 end
 
 function DataService.Init()

@@ -15,6 +15,12 @@ local DataService = require(Services:WaitForChild("DataService"))
 local PlantingService = {}
 local slotsPerSide = GameConfig.Plots.SlotsPerSide
 local slotCount = slotsPerSide * slotsPerSide
+local restoring: { [Player]: boolean } = {}
+type RestoredPlant = {
+	SlotIndex: number,
+	CropId: string,
+	PlantedAt: number,
+}
 
 local function getOwnedPlot(player: Player): Model?
 	local plot = PlotService.GetPlot(player)
@@ -78,6 +84,76 @@ local function getPlant(slot: BasePart): BasePart?
 	return nil
 end
 
+local function createPlant(slot: BasePart, cropId: string, plantedAt: number)
+	local plant = Instance.new("Part")
+	plant.Name = "CropPlant"
+	plant.Anchored = true
+	plant.Size = Vector3.new(1.5, 2, 1.5)
+	plant.Material = Enum.Material.Grass
+	plant.Color = Color3.fromRGB(72, 145, 74)
+	plant.CFrame = slot.CFrame * CFrame.new(0, slot.Size.Y / 2 + plant.Size.Y / 2, 0)
+	plant:SetAttribute("CropId", cropId)
+	plant:SetAttribute("PlantedAt", plantedAt)
+	plant.Parent = slot
+end
+
+local function restorePlants(player: Player)
+	while player.Parent and not DataService.GetData(player) do
+		task.wait(0.1)
+	end
+	if not player.Parent then
+		return
+	end
+
+	local plot = getOwnedPlot(player)
+	while player.Parent and not plot do
+		task.wait(0.1)
+		plot = getOwnedPlot(player)
+	end
+	if not plot then
+		return
+	end
+
+	-- OwnerUserId cleanup runs through task.defer; yield so resetPlot finishes first.
+	task.wait()
+	local objects = ensureSlots(plot)
+	local data = DataService.GetData(player)
+	if not objects or not data or getOwnedPlot(player) ~= plot then
+		return
+	end
+
+	restoring[player] = true
+	local restored: { RestoredPlant } = {}
+	for slotKey, savedPlant in data.Plants do
+		local slotIndex = tonumber(slotKey)
+		local crop = CropConfig.GetCrop(savedPlant.CropId)
+		local slot = slotIndex and getSlot(plot, slotIndex)
+		if crop and slot and not getPlant(slot) then
+			createPlant(slot, crop.Id, savedPlant.PlantedAt)
+			table.insert(restored, {
+				SlotIndex = slotIndex,
+				CropId = crop.Id,
+				PlantedAt = savedPlant.PlantedAt,
+			})
+		end
+	end
+	restoring[player] = nil
+
+	if #restored > 0 then
+		task.wait(2)
+		for _, plantInfo in restored do
+			if player.Parent and getOwnedPlot(player) == plot then
+				Remotes.PlotChanged:FireClient(
+					player,
+					plantInfo.SlotIndex,
+					plantInfo.CropId,
+					plantInfo.PlantedAt
+				)
+			end
+		end
+	end
+end
+
 -- Deja la parcela lista para un nuevo dueno: slots completos y sin plantas
 local function resetPlot(plot: Model)
 	local objects = ensureSlots(plot)
@@ -93,6 +169,9 @@ local function resetPlot(plot: Model)
 end
 
 local function plantSeed(player: Player, cropId: any, slotIndex: any)
+	if restoring[player] then
+		return
+	end
 	if type(cropId) ~= "string" or type(slotIndex) ~= "number" then
 		return
 	end
@@ -110,20 +189,15 @@ local function plantSeed(player: Player, cropId: any, slotIndex: any)
 	end
 
 	local plantedAt = os.time()
-	local plant = Instance.new("Part")
-	plant.Name = "CropPlant"
-	plant.Anchored = true
-	plant.Size = Vector3.new(1.5, 2, 1.5)
-	plant.Material = Enum.Material.Grass
-	plant.Color = Color3.fromRGB(72, 145, 74)
-	plant.CFrame = slot.CFrame * CFrame.new(0, slot.Size.Y / 2 + plant.Size.Y / 2, 0)
-	plant:SetAttribute("CropId", cropId)
-	plant:SetAttribute("PlantedAt", plantedAt)
-	plant.Parent = slot
+	createPlant(slot, cropId, plantedAt)
+	DataService.SetPlant(player, slotIndex, cropId, plantedAt)
 	Remotes.PlotChanged:FireClient(player, slotIndex, cropId, plantedAt)
 end
 
 local function harvestCrop(player: Player, slotIndex: any)
+	if restoring[player] then
+		return
+	end
 	if type(slotIndex) ~= "number" then
 		return
 	end
@@ -147,6 +221,7 @@ local function harvestCrop(player: Player, slotIndex: any)
 	end
 
 	DataService.AddHarvest(player, cropId, 1)
+	DataService.ClearPlant(player, slotIndex)
 	plant:Destroy()
 	Remotes.PlotChanged:FireClient(player, slotIndex, nil, nil)
 end
@@ -158,6 +233,13 @@ end
 function PlantingService.Start()
 	Remotes.PlantSeed.OnServerEvent:Connect(plantSeed)
 	Remotes.HarvestCrop.OnServerEvent:Connect(harvestCrop)
+	local Players = game:GetService("Players")
+	Players.PlayerAdded:Connect(function(player)
+		task.spawn(restorePlants, player)
+	end)
+	for _, player in Players:GetPlayers() do
+		task.spawn(restorePlants, player)
+	end
 
 	local plotsFolder = Workspace:WaitForChild("Plots", 10)
 	if not plotsFolder then
