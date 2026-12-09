@@ -5,14 +5,14 @@ local Remotes = require(ReplicatedStorage:WaitForChild("Shared"):WaitForChild("R
 local PingService = {}
 
 function PingService.Init()
-    print("[PingService] Init")
+	print("[PingService] Init")
 end
 
 function PingService.Start()
-    Remotes.Ping.OnServerEvent:Connect(function(player: Player)
-        print("[PingService] Ping recibido de " .. player.Name)
-        Remotes.Ping:FireClient(player)
-    end)
+	Remotes.Ping.OnServerEvent:Connect(function(player: Player)
+		print("[PingService] Ping recibido de " .. player.Name)
+		Remotes.Ping:FireClient(player)
+	end)
 end
 
 return PingService

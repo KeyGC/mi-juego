@@ -27,7 +27,7 @@
 ## Flujo de trabajo con issues
 - Trabajar SOLO en la issue asignada. Una rama y un PR por issue: agent/Txx-nombre.
 - Solo editar los archivos listados en la issue. Si necesitas otro, detente y comentalo en la issue.
-- Antes del commit: stylua src. Entregar archivos completos.
+- Antes del commit: stylua SOLO sobre los archivos que modificaste (ejemplo: stylua src/shared/CropConfig.luau). Nunca stylua src completo.
 - No mergear tu propio PR. Lo revisa y prueba el humano en Studio.
 
 ## Dueno de cada archivo compartido (nadie mas lo edita)
