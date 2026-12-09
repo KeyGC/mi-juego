@@ -1,10 +1,33 @@
 --!strict
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
-local Remotes = require(ReplicatedStorage:WaitForChild("Shared"):WaitForChild("Remotes"))
+local Controllers = script.Parent:FindFirstChild("Controllers")
+local loaded: { [string]: any } = {}
 
-Remotes.Ping.OnClientEvent:Connect(function()
-    print("[Client] Pong recibido del servidor")
-end)
+if Controllers then
+	for _, module in Controllers:GetChildren() do
+		if module:IsA("ModuleScript") then
+			local ok, result = pcall(require, module)
+			if ok then
+				loaded[module.Name] = result
+			else
+				warn("[Client] Error cargando " .. module.Name .. ": " .. tostring(result))
+			end
+		end
+	end
+end
 
-Remotes.Ping:FireServer()
-print("[Client] Ping enviado")
+for _, controller in loaded do
+	if type(controller) == "table" and controller.Init then
+		controller.Init()
+	end
+end
+
+for _, controller in loaded do
+	if type(controller) == "table" and controller.Start then
+		task.spawn(controller.Start)
+	end
+end
+
+if Controllers then
+	print("[Client] Controllers cargados:", #Controllers:GetChildren())
+end
