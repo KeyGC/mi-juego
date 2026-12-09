@@ -1,6 +1,6 @@
 --!strict
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
-local Controllers = script.Parent:FindFirstChild("Controllers")
+local Controllers = script:FindFirstChild("Controllers")
 local loaded: { [string]: any } = {}
 
 if Controllers then
