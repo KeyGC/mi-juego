@@ -1,248 +1,454 @@
 --!strict
--- Controlador de parcela del jugador local:
--- Crea ProximityPrompts solo en los slots de la parcela propia para plantar y cosechar,
--- escucha PlotChanged para actualizar el estado visual y StatsChanged para las semillas.
+-- Controlador de parcela del jugador local (plantado libre v2):
+-- - Marcador local (disco plano en CurrentCamera) verde/rojo sobre la base de su parcela.
+-- - Raycast para plantar (base de la parcela propia) y cosechar (anclas Plant_*).
+-- - Boton "Cosechar todo" (0.12s entre disparos) y aviso flotante de tiempo restante.
 
+local GuiService = game:GetService("GuiService")
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
 local Workspace = game:GetService("Workspace")
 
 local Shared = ReplicatedStorage:WaitForChild("Shared")
 local CropConfig = require(Shared:WaitForChild("CropConfig"))
+local GameConfig = require(Shared:WaitForChild("GameConfig"))
 local Remotes = require(Shared:WaitForChild("Remotes"))
+
+local SeedBarController = require(script.Parent:WaitForChild("SeedBarController"))
 
 local localPlayer = Players.LocalPlayer
 
-local PROMPT_NAME = "PlotSlotPrompt"
-local OUTLINE_NAME = "PlotSlotOutline"
-local GUI_NAME = "SeedSelectorGui"
-local TICK_SECONDS = 0.5
+local GUI_NAME = "PlotGui"
+local PLANT_PREFIX = "Plant_"
+local MAX_RAY_DISTANCE = 500
+local TAP_MAX_DISTANCE_PX = 10
+local TAP_MAX_DURATION_SEC = 0.35
+local HARVEST_ALL_INTERVAL_SEC = 0.12
+local NOTICE_DURATION_SEC = 1.8
+local HARVEST_DEBOUNCE_SEC = 1.0
+local MARKER_HEIGHT = 0.15
 
-local COLOR_GROWING = Color3.fromRGB(255, 196, 61)
-local COLOR_READY = Color3.fromRGB(92, 224, 110)
-local COLOR_SELECTED_BG = Color3.fromRGB(54, 128, 76)
-local COLOR_UNSELECTED_BG = Color3.fromRGB(28, 42, 34)
+local COLOR_MARKER_VALID = Color3.fromRGB(76, 217, 100)
+local COLOR_MARKER_INVALID = Color3.fromRGB(235, 78, 78)
+local COLOR_BUTTON_BG = Color3.fromRGB(58, 132, 82)
+local COLOR_BUTTON_IDLE_BG = Color3.fromRGB(34, 58, 44)
+local COLOR_NOTICE_BG = Color3.fromRGB(24, 42, 32)
 
-type SlotState = {
-	CropId: string,
-	PlantedAt: number,
+type PlantConfig = {
+	MinDistance: number,
+	MaxPerPlot: number,
+	EdgeMargin: number,
 }
 
-type SlotEntry = {
-	Index: number,
-	Part: BasePart,
-	Prompt: ProximityPrompt,
-	Outline: SelectionBox,
-}
-
-type SeedButton = {
-	CropId: string,
-	CropName: string,
-	Button: TextButton,
-	Stroke: UIStroke,
+type TrackedInput = {
+	StartPos: Vector2,
+	StartTime: number,
 }
 
 local PlotController = {}
 
-local allCrops = CropConfig.GetAll()
-local selectedCropId: string = if #allCrops > 0 then allCrops[1].Id else "musgo"
-local seedsInventory: { [string]: number } = {}
-local slotStates: { [number]: SlotState } = {}
-local slotEntries: { [number]: SlotEntry } = {}
-local seedButtons: { SeedButton } = {}
-
 local activePlot: Model? = nil
+local activeObjects: Folder? = nil
+local plantAnchors: { BasePart } = {}
 local plotConnections: { RBXScriptConnection } = {}
+local activeInputs: { [InputObject]: TrackedInput } = {}
+local pendingHarvests: { [number]: number } = {}
+
+local placementMarker: Part? = nil
+local harvestAllButton: TextButton? = nil
+local noticeLabel: TextLabel? = nil
+local noticeToken = 0
+local isHarvestingAll = false
 local started = false
 
-local function getSeedCount(cropId: string): number
-	local count = seedsInventory[cropId]
-	if type(count) == "number" then
-		return math.max(0, math.floor(count))
+local baseRaycastParams = RaycastParams.new()
+baseRaycastParams.FilterType = Enum.RaycastFilterType.Include
+baseRaycastParams.IgnoreWater = true
+
+local harvestRaycastParams = RaycastParams.new()
+harvestRaycastParams.FilterType = Enum.RaycastFilterType.Include
+harvestRaycastParams.IgnoreWater = true
+
+-- Ganchos de feedback visual/sonoro (para conectar sonido y efectos en futuras issues).
+local function onPlantPlaced(_cropId: string, _x: number, _z: number) end
+
+local function onPlantHarvested(_plantId: number, _cropId: string) end
+
+local function onPlantNotReady(_plantId: number, _cropId: string, _remainingSeconds: number) end
+
+local function onPlacementInvalid(_cropId: string, _x: number, _z: number) end
+
+local function getPlantConfig(): PlantConfig
+	local plants = (GameConfig :: any).Plants
+	if type(plants) == "table" then
+		return {
+			MinDistance = if type(plants.MinDistance) == "number" then plants.MinDistance else 2.5,
+			MaxPerPlot = if type(plants.MaxPerPlot) == "number" then plants.MaxPerPlot else 60,
+			EdgeMargin = if type(plants.EdgeMargin) == "number" then plants.EdgeMargin else 2,
+		}
 	end
-	return 0
+	return {
+		MinDistance = 2.5,
+		MaxPerPlot = 60,
+		EdgeMargin = 2,
+	}
 end
 
-local function getCropName(cropId: string): string
+local function isPlantAnchor(instance: Instance): boolean
+	return instance:IsA("BasePart") and string.sub(instance.Name, 1, #PLANT_PREFIX) == PLANT_PREFIX
+end
+
+local function toViewportPoint(inputPos: Vector3): Vector2
+	local topLeftInset = GuiService:GetGuiInset()
+	return Vector2.new(inputPos.X + topLeftInset.X, inputPos.Y + topLeftInset.Y)
+end
+
+local function formatRemainingTime(seconds: number): string
+	local rounded = math.max(1, math.ceil(seconds))
+	if rounded >= 60 then
+		local mins = math.floor(rounded / 60)
+		local secs = rounded % 60
+		return string.format("%dm %ds", mins, secs)
+	end
+	return tostring(rounded) .. "s"
+end
+
+local function showNotice(text: string)
+	if not noticeLabel then
+		return
+	end
+	noticeToken += 1
+	local currentToken = noticeToken
+	noticeLabel.Text = text
+	noticeLabel.Visible = true
+
+	task.delay(NOTICE_DURATION_SEC, function()
+		if noticeLabel and noticeToken == currentToken then
+			noticeLabel.Visible = false
+		end
+	end)
+end
+
+local function readAnchorInfo(anchor: BasePart): (number?, string?, number?)
+	local rawId = anchor:GetAttribute("PlantId")
+	local plantId: number? = nil
+	if type(rawId) == "number" then
+		plantId = rawId
+	else
+		local matched = string.match(anchor.Name, "^Plant_(%d+)$")
+		if matched then
+			plantId = tonumber(matched)
+		end
+	end
+
+	local rawCropId = anchor:GetAttribute("CropId")
+	local cropId = if type(rawCropId) == "string" then rawCropId else nil
+
+	local rawPlantedAt = anchor:GetAttribute("PlantedAt")
+	local plantedAt = if type(rawPlantedAt) == "number" then rawPlantedAt else nil
+
+	return plantId, cropId, plantedAt
+end
+
+local function getAnchorLocalXZ(anchor: BasePart, base: BasePart): (number, number)
+	local attrX = anchor:GetAttribute("X")
+	local attrZ = anchor:GetAttribute("Z")
+	if type(attrX) == "number" and type(attrZ) == "number" then
+		return attrX, attrZ
+	end
+	local localPos = base.CFrame:PointToObjectSpace(anchor.Position)
+	return localPos.X, localPos.Z
+end
+
+local function isPlantReady(
+	cropId: string,
+	plantedAt: number,
+	nowServerTime: number
+): (boolean, number)
 	local crop = CropConfig.GetCrop(cropId)
-	if crop then
-		return crop.Name
+	if not crop then
+		return false, 0
 	end
-	return cropId
+	local remaining = (plantedAt + crop.GrowSeconds) - nowServerTime
+	return remaining <= 0, math.max(0, remaining)
 end
 
-local function getSlotIndex(instance: Instance): number?
-	local attr = instance:GetAttribute("SlotIndex")
-	if type(attr) == "number" then
-		return math.floor(attr)
+local function countReadyPlants(): number
+	local now = Workspace:GetServerTimeNow()
+	local readyCount = 0
+	for _, anchor in plantAnchors do
+		if anchor.Parent then
+			local _plantId, cropId, plantedAt = readAnchorInfo(anchor)
+			if cropId and plantedAt then
+				local ready = isPlantReady(cropId, plantedAt, now)
+				if ready then
+					readyCount += 1
+				end
+			end
+		end
 	end
-	local matched = string.match(instance.Name, "^Slot_(%d+)$")
-	if matched then
-		return tonumber(matched)
+	return readyCount
+end
+
+local function updateHarvestAllButton()
+	if not harvestAllButton then
+		return
+	end
+	local readyCount = countReadyPlants()
+	if readyCount > 0 then
+		harvestAllButton.Text = "Cosechar todo (" .. tostring(readyCount) .. ")"
+		harvestAllButton.BackgroundColor3 = COLOR_BUTTON_BG
+	else
+		harvestAllButton.Text = "Cosechar todo"
+		harvestAllButton.BackgroundColor3 = COLOR_BUTTON_IDLE_BG
+	end
+end
+
+local function isPlacementValid(base: BasePart, localX: number, localZ: number): boolean
+	local cfg = getPlantConfig()
+	if #plantAnchors >= cfg.MaxPerPlot then
+		return false
+	end
+
+	local halfX = base.Size.X / 2 - cfg.EdgeMargin
+	local halfZ = base.Size.Z / 2 - cfg.EdgeMargin
+	if halfX < 0 or halfZ < 0 then
+		return false
+	end
+	if math.abs(localX) > halfX or math.abs(localZ) > halfZ then
+		return false
+	end
+
+	local minDistSq = cfg.MinDistance * cfg.MinDistance
+	for _, anchor in plantAnchors do
+		if anchor.Parent then
+			local px, pz = getAnchorLocalXZ(anchor, base)
+			local dx = localX - px
+			local dz = localZ - pz
+			if (dx * dx + dz * dz) < minDistSq then
+				return false
+			end
+		end
+	end
+
+	return true
+end
+
+local function getOrCreateMarker(): Part
+	if placementMarker then
+		return placementMarker
+	end
+	local cfg = getPlantConfig()
+	local diameter = math.max(1, cfg.MinDistance)
+
+	local part = Instance.new("Part")
+	part.Name = "PlantPlacementMarker"
+	part.Shape = Enum.PartType.Cylinder
+	part.Anchored = true
+	part.CanCollide = false
+	part.CanQuery = false
+	part.CanTouch = false
+	part.CastShadow = false
+	part.TopSurface = Enum.SurfaceType.Smooth
+	part.BottomSurface = Enum.SurfaceType.Smooth
+	part.Material = Enum.Material.Neon
+	part.Transparency = 0.4
+	part.Size = Vector3.new(MARKER_HEIGHT, diameter, diameter)
+	part.Color = COLOR_MARKER_VALID
+	placementMarker = part
+	return part
+end
+
+local function hideMarker()
+	if placementMarker and placementMarker.Parent then
+		placementMarker.Parent = nil
+	end
+end
+
+local function raycastPlotBase(viewportPos: Vector2): (BasePart?, RaycastResult?)
+	local plot = activePlot
+	if not plot then
+		return nil, nil
+	end
+	local base = plot.PrimaryPart
+	local camera = Workspace.CurrentCamera
+	if not base or not camera then
+		return nil, nil
+	end
+
+	baseRaycastParams.FilterDescendantsInstances = { base }
+	local ray = camera:ViewportPointToRay(viewportPos.X, viewportPos.Y)
+	local result =
+		Workspace:Raycast(ray.Origin, ray.Direction * MAX_RAY_DISTANCE, baseRaycastParams)
+	return base, result
+end
+
+local function raycastPlantAnchor(viewportPos: Vector2): BasePart?
+	if #plantAnchors == 0 then
+		return nil
+	end
+	local camera = Workspace.CurrentCamera
+	if not camera then
+		return nil
+	end
+
+	harvestRaycastParams.FilterDescendantsInstances = plantAnchors
+	local ray = camera:ViewportPointToRay(viewportPos.X, viewportPos.Y)
+	local result =
+		Workspace:Raycast(ray.Origin, ray.Direction * MAX_RAY_DISTANCE, harvestRaycastParams)
+	if result and result.Instance:IsA("BasePart") and isPlantAnchor(result.Instance) then
+		return result.Instance
 	end
 	return nil
 end
 
-local function getRemainingSeconds(state: SlotState): number
-	local crop = CropConfig.GetCrop(state.CropId)
-	if not crop then
-		return 0
-	end
-	local elapsed = Workspace:GetServerTimeNow() - state.PlantedAt
-	return math.max(0, math.ceil(crop.GrowSeconds - elapsed))
-end
-
-local function updateSlotVisual(entry: SlotEntry)
-	local state = slotStates[entry.Index]
-	if not state then
-		local seedCount = getSeedCount(selectedCropId)
-		local cropName = getCropName(selectedCropId)
-		entry.Prompt.ObjectText = "Slot " .. tostring(entry.Index)
-		entry.Prompt.ActionText = "Plantar " .. cropName .. " (" .. tostring(seedCount) .. ")"
-		entry.Prompt.Enabled = true
-		entry.Outline.Visible = false
+local function updateMarkerAt(viewportPos: Vector2)
+	local selectedCrop = SeedBarController.GetSelectedCrop()
+	if not selectedCrop then
+		hideMarker()
 		return
 	end
 
-	local cropName = getCropName(state.CropId)
-	local remaining = getRemainingSeconds(state)
-	if remaining > 0 then
-		entry.Prompt.ObjectText = cropName
-		entry.Prompt.ActionText = "Creciendo (" .. tostring(remaining) .. "s)"
-		entry.Prompt.Enabled = true
-		entry.Outline.Color3 = COLOR_GROWING
-		entry.Outline.Visible = true
-	else
-		entry.Prompt.ObjectText = cropName .. " listo"
-		entry.Prompt.ActionText = "Cosechar " .. cropName
-		entry.Prompt.Enabled = true
-		entry.Outline.Color3 = COLOR_READY
-		entry.Outline.Visible = true
-	end
-end
-
-local function refreshAllSlots()
-	for _, entry in slotEntries do
-		updateSlotVisual(entry)
-	end
-end
-
-local function refreshSeedSelector()
-	for _, item in seedButtons do
-		local count = getSeedCount(item.CropId)
-		local isSelected = item.CropId == selectedCropId
-		item.Button.Text = item.CropName .. " (" .. tostring(count) .. ")"
-		item.Button.BackgroundColor3 = if isSelected then COLOR_SELECTED_BG else COLOR_UNSELECTED_BG
-		item.Stroke.Thickness = if isSelected then 2 else 1
-		item.Stroke.Color = if isSelected
-			then Color3.fromRGB(145, 240, 165)
-			else Color3.fromRGB(80, 100, 88)
-	end
-end
-
-local function ensureValidSelectedCrop()
-	if getSeedCount(selectedCropId) > 0 then
+	local base, hit = raycastPlotBase(viewportPos)
+	if not base or not hit then
+		hideMarker()
 		return
 	end
-	for _, crop in allCrops do
-		if getSeedCount(crop.Id) > 0 then
-			selectedCropId = crop.Id
+
+	local localPos = base.CFrame:PointToObjectSpace(hit.Position)
+	local valid = isPlacementValid(base, localPos.X, localPos.Z)
+
+	local camera = Workspace.CurrentCamera
+	if not camera then
+		hideMarker()
+		return
+	end
+
+	local marker = getOrCreateMarker()
+	local cfg = getPlantConfig()
+	local diameter = math.max(1, cfg.MinDistance)
+	marker.Size = Vector3.new(MARKER_HEIGHT, diameter, diameter)
+	marker.Color = if valid then COLOR_MARKER_VALID else COLOR_MARKER_INVALID
+	marker.CFrame = base.CFrame
+		* CFrame.new(localPos.X, base.Size.Y / 2 + MARKER_HEIGHT / 2 + 0.02, localPos.Z)
+		* CFrame.Angles(0, 0, math.rad(90))
+	if marker.Parent ~= camera then
+		marker.Parent = camera
+	end
+end
+
+local function tryHarvestAnchor(anchor: BasePart)
+	local plantId, cropId, plantedAt = readAnchorInfo(anchor)
+	if not plantId or not cropId or not plantedAt then
+		return
+	end
+
+	local ready, remaining = isPlantReady(cropId, plantedAt, Workspace:GetServerTimeNow())
+	if ready then
+		local lastFired = pendingHarvests[plantId]
+		if lastFired and (os.clock() - lastFired) < HARVEST_DEBOUNCE_SEC then
 			return
 		end
+		pendingHarvests[plantId] = os.clock()
+		Remotes.HarvestCrop:FireServer(plantId)
+		onPlantHarvested(plantId, cropId)
+	else
+		local crop = CropConfig.GetCrop(cropId)
+		local name = if crop then crop.Name else cropId
+		showNotice(name .. ": falta " .. formatRemainingTime(remaining))
+		onPlantNotReady(plantId, cropId, remaining)
 	end
 end
 
-local function onSlotTriggered(slotIndex: number)
-	local state = slotStates[slotIndex]
-	if not state then
-		Remotes.PlantSeed:FireServer(selectedCropId, slotIndex)
+local function handleTap(viewportPos: Vector2)
+	if not activePlot or not activePlot.PrimaryPart then
 		return
 	end
-	if getRemainingSeconds(state) <= 0 then
-		Remotes.HarvestCrop:FireServer(slotIndex)
+
+	local hitAnchor = raycastPlantAnchor(viewportPos)
+	if hitAnchor then
+		tryHarvestAnchor(hitAnchor)
+		return
+	end
+
+	local selectedCrop = SeedBarController.GetSelectedCrop()
+	if not selectedCrop then
+		return
+	end
+
+	local base, hit = raycastPlotBase(viewportPos)
+	if not base or not hit then
+		return
+	end
+
+	local localPos = base.CFrame:PointToObjectSpace(hit.Position)
+	if isPlacementValid(base, localPos.X, localPos.Z) then
+		Remotes.PlantSeed:FireServer(selectedCrop, localPos.X, localPos.Z)
+		onPlantPlaced(selectedCrop, localPos.X, localPos.Z)
+	else
+		onPlacementInvalid(selectedCrop, localPos.X, localPos.Z)
 	end
 end
 
-local function unbindSlot(slotIndex: number)
-	local entry = slotEntries[slotIndex]
-	if not entry then
+local function harvestAllReady()
+	if isHarvestingAll then
 		return
 	end
-	if entry.Prompt.Parent then
-		entry.Prompt:Destroy()
-	end
-	if entry.Outline.Parent then
-		entry.Outline:Destroy()
-	end
-	slotEntries[slotIndex] = nil
-end
 
-local function bindSlot(instance: Instance)
-	if not instance:IsA("BasePart") then
-		return
-	end
-	local slotIndex = getSlotIndex(instance)
-	if not slotIndex then
-		return
-	end
-	if slotEntries[slotIndex] and slotEntries[slotIndex].Part == instance then
-		return
-	end
-	unbindSlot(slotIndex)
+	local now = Workspace:GetServerTimeNow()
+	local toHarvest: { { Id: number, CropId: string, Anchor: BasePart } } = {}
 
-	local existingPrompt = instance:FindFirstChild(PROMPT_NAME)
-	if existingPrompt then
-		existingPrompt:Destroy()
-	end
-	local existingOutline = instance:FindFirstChild(OUTLINE_NAME)
-	if existingOutline then
-		existingOutline:Destroy()
-	end
-
-	local prompt = Instance.new("ProximityPrompt")
-	prompt.Name = PROMPT_NAME
-	prompt.KeyboardKeyCode = Enum.KeyCode.E
-	prompt.HoldDuration = 0
-	prompt.MaxActivationDistance = 10
-	prompt.RequiresLineOfSight = false
-	prompt.ClickablePrompt = true
-	prompt.Parent = instance
-
-	local outline = Instance.new("SelectionBox")
-	outline.Name = OUTLINE_NAME
-	outline.Adornee = instance
-	outline.LineThickness = 0.05
-	outline.SurfaceTransparency = 0.85
-	outline.Visible = false
-	outline.Parent = instance
-
-	local entry: SlotEntry = {
-		Index = slotIndex,
-		Part = instance,
-		Prompt = prompt,
-		Outline = outline,
-	}
-	slotEntries[slotIndex] = entry
-
-	prompt.Triggered:Connect(function()
-		onSlotTriggered(slotIndex)
-	end)
-
-	-- Si el slot ya traia atributos de estado antes de conectarse al remote, leerlos como respaldo.
-	if not slotStates[slotIndex] then
-		local attrCrop = instance:GetAttribute("CropId")
-		local attrPlantedAt = instance:GetAttribute("PlantedAt")
-		if type(attrCrop) == "string" then
-			slotStates[slotIndex] = {
-				CropId = attrCrop,
-				PlantedAt = if type(attrPlantedAt) == "number"
-					then attrPlantedAt
-					else Workspace:GetServerTimeNow(),
-			}
+	for _, anchor in plantAnchors do
+		if anchor.Parent then
+			local plantId, cropId, plantedAt = readAnchorInfo(anchor)
+			if plantId and cropId and plantedAt then
+				local ready = isPlantReady(cropId, plantedAt, now)
+				if ready then
+					table.insert(toHarvest, {
+						Id = plantId,
+						CropId = cropId,
+						Anchor = anchor,
+					})
+				end
+			end
 		end
 	end
 
-	updateSlotVisual(entry)
+	if #toHarvest == 0 then
+		showNotice("No hay plantas listas")
+		return
+	end
+
+	isHarvestingAll = true
+	task.spawn(function()
+		for index, item in toHarvest do
+			if not activeObjects or item.Anchor.Parent ~= activeObjects then
+				continue
+			end
+			pendingHarvests[item.Id] = os.clock()
+			Remotes.HarvestCrop:FireServer(item.Id)
+			onPlantHarvested(item.Id, item.CropId)
+			if index < #toHarvest then
+				task.wait(HARVEST_ALL_INTERVAL_SEC)
+			end
+		end
+		isHarvestingAll = false
+		updateHarvestAllButton()
+	end)
+end
+
+local function rebuildPlantAnchors()
+	table.clear(plantAnchors)
+	if activeObjects then
+		for _, child in activeObjects:GetChildren() do
+			if isPlantAnchor(child) then
+				table.insert(plantAnchors, child :: BasePart)
+			end
+		end
+	end
+	updateHarvestAllButton()
 end
 
 local function clearBoundPlot()
@@ -250,41 +456,40 @@ local function clearBoundPlot()
 		conn:Disconnect()
 	end
 	table.clear(plotConnections)
-
-	for slotIndex in slotEntries do
-		unbindSlot(slotIndex)
-	end
-	table.clear(slotStates)
+	table.clear(plantAnchors)
+	table.clear(pendingHarvests)
+	activeObjects = nil
 	activePlot = nil
+	hideMarker()
+	updateHarvestAllButton()
 end
 
-local function bindObjectsFolder(objects: Instance)
-	for _, child in objects:GetChildren() do
-		bindSlot(child)
-	end
+local function bindObjectsFolder(objects: Folder)
+	activeObjects = objects
+	rebuildPlantAnchors()
 
 	table.insert(
 		plotConnections,
-		objects.ChildAdded:Connect(function(child)
-			bindSlot(child)
-			if child:IsA("BasePart") and not getSlotIndex(child) then
-				table.insert(
-					plotConnections,
-					child:GetAttributeChangedSignal("SlotIndex"):Connect(function()
-						bindSlot(child)
-					end)
-				)
+		objects.ChildAdded:Connect(function(child: Instance)
+			if isPlantAnchor(child) then
+				table.insert(plantAnchors, child :: BasePart)
+				updateHarvestAllButton()
 			end
 		end)
 	)
 
 	table.insert(
 		plotConnections,
-		objects.ChildRemoved:Connect(function(child)
-			local slotIndex = getSlotIndex(child)
-			if slotIndex and slotEntries[slotIndex] and slotEntries[slotIndex].Part == child then
-				unbindSlot(slotIndex)
+		objects.ChildRemoved:Connect(function(child: Instance)
+			local idx = table.find(plantAnchors, child :: BasePart)
+			if idx then
+				table.remove(plantAnchors, idx)
 			end
+			local plantId = child:GetAttribute("PlantId")
+			if type(plantId) == "number" then
+				pendingHarvests[plantId] = nil
+			end
+			updateHarvestAllButton()
 		end)
 	)
 end
@@ -297,13 +502,13 @@ local function bindPlot(plot: Model)
 	activePlot = plot
 
 	local objects = plot:FindFirstChild("Objects")
-	if objects then
+	if objects and objects:IsA("Folder") then
 		bindObjectsFolder(objects)
 	else
 		table.insert(
 			plotConnections,
-			plot.ChildAdded:Connect(function(child)
-				if child.Name == "Objects" then
+			plot.ChildAdded:Connect(function(child: Instance)
+				if child.Name == "Objects" and child:IsA("Folder") then
 					bindObjectsFolder(child)
 				end
 			end)
@@ -333,10 +538,7 @@ local function watchPlot(plot: Instance)
 	end)
 end
 
-local function buildSeedSelectorGui()
-	if #allCrops == 0 then
-		return
-	end
+local function buildGui()
 	local playerGui = localPlayer:WaitForChild("PlayerGui")
 	local existing = playerGui:FindFirstChild(GUI_NAME)
 	if existing then
@@ -349,92 +551,77 @@ local function buildSeedSelectorGui()
 	gui.DisplayOrder = 10
 	gui.Parent = playerGui
 
-	local bar = Instance.new("Frame")
-	bar.Name = "SeedBar"
-	bar.AnchorPoint = Vector2.new(0.5, 1)
-	bar.Position = UDim2.fromScale(0.5, 0.97)
-	bar.Size = UDim2.fromScale(0.52, 0.08)
-	bar.BackgroundColor3 = Color3.fromRGB(18, 28, 22)
-	bar.BackgroundTransparency = 0.2
-	bar.BorderSizePixel = 0
-	bar.Parent = gui
+	local harvestBtn = Instance.new("TextButton")
+	harvestBtn.Name = "HarvestAllButton"
+	harvestBtn.AnchorPoint = Vector2.new(1, 0)
+	harvestBtn.Position = UDim2.fromScale(0.98, 0.15)
+	harvestBtn.Size = UDim2.fromScale(0.16, 0.07)
+	harvestBtn.BackgroundColor3 = COLOR_BUTTON_IDLE_BG
+	harvestBtn.BackgroundTransparency = 0.15
+	harvestBtn.BorderSizePixel = 0
+	harvestBtn.Font = Enum.Font.GothamBold
+	harvestBtn.TextColor3 = Color3.new(1, 1, 1)
+	harvestBtn.TextScaled = true
+	harvestBtn.TextWrapped = true
+	harvestBtn.Text = "Cosechar todo"
+	harvestBtn.AutoButtonColor = true
+	harvestBtn.Parent = gui
 
-	local sizeConstraint = Instance.new("UISizeConstraint")
-	sizeConstraint.MinSize = Vector2.new(240, 38)
-	sizeConstraint.MaxSize = Vector2.new(560, 64)
-	sizeConstraint.Parent = bar
+	local btnConstraint = Instance.new("UISizeConstraint")
+	btnConstraint.MinSize = Vector2.new(96, 36)
+	btnConstraint.MaxSize = Vector2.new(180, 56)
+	btnConstraint.Parent = harvestBtn
 
-	local barCorner = Instance.new("UICorner")
-	barCorner.CornerRadius = UDim.new(0.18, 0)
-	barCorner.Parent = bar
+	local btnCorner = Instance.new("UICorner")
+	btnCorner.CornerRadius = UDim.new(0.22, 0)
+	btnCorner.Parent = harvestBtn
 
-	local padding = Instance.new("UIPadding")
-	padding.PaddingTop = UDim.new(0.12, 0)
-	padding.PaddingBottom = UDim.new(0.12, 0)
-	padding.PaddingLeft = UDim.new(0.02, 0)
-	padding.PaddingRight = UDim.new(0.02, 0)
-	padding.Parent = bar
+	local btnPadding = Instance.new("UIPadding")
+	btnPadding.PaddingTop = UDim.new(0.14, 0)
+	btnPadding.PaddingBottom = UDim.new(0.14, 0)
+	btnPadding.PaddingLeft = UDim.new(0.08, 0)
+	btnPadding.PaddingRight = UDim.new(0.08, 0)
+	btnPadding.Parent = harvestBtn
 
-	local layout = Instance.new("UIListLayout")
-	layout.FillDirection = Enum.FillDirection.Horizontal
-	layout.HorizontalAlignment = Enum.HorizontalAlignment.Center
-	layout.VerticalAlignment = Enum.VerticalAlignment.Center
-	layout.SortOrder = Enum.SortOrder.LayoutOrder
-	layout.Padding = UDim.new(0.02, 0)
-	layout.Parent = bar
+	harvestAllButton = harvestBtn
 
-	table.clear(seedButtons)
-	local buttonWidthScale = (1 - 0.02 * (#allCrops - 1)) / #allCrops
-	for index, crop in allCrops do
-		local button = Instance.new("TextButton")
-		button.Name = crop.Id .. "Button"
-		button.LayoutOrder = index
-		button.Size = UDim2.fromScale(buttonWidthScale, 1)
-		button.Font = Enum.Font.GothamBold
-		button.TextColor3 = Color3.new(1, 1, 1)
-		button.TextScaled = true
-		button.AutoButtonColor = true
-		button.BorderSizePixel = 0
-		button.Parent = bar
+	local notice = Instance.new("TextLabel")
+	notice.Name = "PlantNoticeLabel"
+	notice.AnchorPoint = Vector2.new(0.5, 1)
+	notice.Position = UDim2.fromScale(0.5, 0.85)
+	notice.Size = UDim2.fromScale(0.36, 0.06)
+	notice.BackgroundColor3 = COLOR_NOTICE_BG
+	notice.BackgroundTransparency = 0.15
+	notice.BorderSizePixel = 0
+	notice.Font = Enum.Font.GothamBold
+	notice.TextColor3 = Color3.fromRGB(255, 214, 102)
+	notice.TextScaled = true
+	notice.TextWrapped = true
+	notice.Text = ""
+	notice.Visible = false
+	notice.Parent = gui
 
-		local corner = Instance.new("UICorner")
-		corner.CornerRadius = UDim.new(0.16, 0)
-		corner.Parent = button
+	local noticeConstraint = Instance.new("UISizeConstraint")
+	noticeConstraint.MinSize = Vector2.new(180, 30)
+	noticeConstraint.MaxSize = Vector2.new(400, 50)
+	noticeConstraint.Parent = notice
 
-		local stroke = Instance.new("UIStroke")
-		stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
-		stroke.Parent = button
+	local noticeCorner = Instance.new("UICorner")
+	noticeCorner.CornerRadius = UDim.new(0.25, 0)
+	noticeCorner.Parent = notice
 
-		button.Activated:Connect(function()
-			PlotController.SetSelectedCrop(crop.Id)
-		end)
+	local noticePadding = Instance.new("UIPadding")
+	noticePadding.PaddingTop = UDim.new(0.12, 0)
+	noticePadding.PaddingBottom = UDim.new(0.12, 0)
+	noticePadding.PaddingLeft = UDim.new(0.06, 0)
+	noticePadding.PaddingRight = UDim.new(0.06, 0)
+	noticePadding.Parent = notice
 
-		table.insert(seedButtons, {
-			CropId = crop.Id,
-			CropName = crop.Name,
-			Button = button,
-			Stroke = stroke,
-		})
-	end
-
-	refreshSeedSelector()
-end
-
-function PlotController.GetSelectedCrop(): string
-	return selectedCropId
-end
-
-function PlotController.SetSelectedCrop(cropId: string)
-	if not CropConfig.GetCrop(cropId) then
-		return
-	end
-	selectedCropId = cropId
-	refreshSeedSelector()
-	refreshAllSlots()
+	noticeLabel = notice
 end
 
 function PlotController.Init()
-	print("[PlotController] Init")
+	buildGui()
 end
 
 function PlotController.Start()
@@ -443,47 +630,71 @@ function PlotController.Start()
 	end
 	started = true
 
-	Remotes.PlotChanged.OnClientEvent:Connect(function(slotIndex: any, cropId: any, plantedAt: any)
-		if type(slotIndex) ~= "number" then
+	if harvestAllButton then
+		harvestAllButton.Activated:Connect(harvestAllReady)
+	end
+
+	Remotes.PlotChanged.OnClientEvent:Connect(function(plantId: any, cropId: any, _plantedAt: any)
+		if type(plantId) == "number" and cropId == nil then
+			pendingHarvests[plantId] = nil
+		end
+		updateHarvestAllButton()
+	end)
+
+	UserInputService.InputBegan:Connect(function(input: InputObject, gameProcessedEvent: boolean)
+		if gameProcessedEvent then
 			return
 		end
-		local idx = math.floor(slotIndex)
-		if cropId == nil then
-			slotStates[idx] = nil
-		elseif type(cropId) == "string" then
-			slotStates[idx] = {
-				CropId = cropId,
-				PlantedAt = if type(plantedAt) == "number"
-					then plantedAt
-					else Workspace:GetServerTimeNow(),
-			}
-		else
+		if
+			input.UserInputType ~= Enum.UserInputType.MouseButton1
+			and input.UserInputType ~= Enum.UserInputType.Touch
+		then
+			return
+		end
+		activeInputs[input] = {
+			StartPos = Vector2.new(input.Position.X, input.Position.Y),
+			StartTime = os.clock(),
+		}
+	end)
+
+	UserInputService.InputEnded:Connect(function(input: InputObject, gameProcessedEvent: boolean)
+		local tracked = activeInputs[input]
+		activeInputs[input] = nil
+		if gameProcessedEvent or not tracked then
+			return
+		end
+		if
+			input.UserInputType ~= Enum.UserInputType.MouseButton1
+			and input.UserInputType ~= Enum.UserInputType.Touch
+		then
 			return
 		end
 
-		local entry = slotEntries[idx]
-		if entry then
-			updateSlotVisual(entry)
+		local endPos = Vector2.new(input.Position.X, input.Position.Y)
+		local distance = (endPos - tracked.StartPos).Magnitude
+		local duration = os.clock() - tracked.StartTime
+		if distance < TAP_MAX_DISTANCE_PX and duration < TAP_MAX_DURATION_SEC then
+			handleTap(toViewportPoint(input.Position))
 		end
 	end)
 
-	Remotes.StatsChanged.OnClientEvent:Connect(function(_coins: any, newSeeds: any, _harvest: any)
-		if type(newSeeds) ~= "table" then
-			return
-		end
-		local updated: { [string]: number } = {}
-		for cropId, count in newSeeds do
-			if type(cropId) == "string" and type(count) == "number" then
-				updated[cropId] = math.max(0, math.floor(count))
+	RunService.RenderStepped:Connect(function()
+		local activeTouchPos: Vector3? = nil
+		for inputObj in activeInputs do
+			if inputObj.UserInputType == Enum.UserInputType.Touch then
+				activeTouchPos = inputObj.Position
+				break
 			end
 		end
-		seedsInventory = updated
-		ensureValidSelectedCrop()
-		refreshSeedSelector()
-		refreshAllSlots()
-	end)
 
-	task.spawn(buildSeedSelectorGui)
+		if activeTouchPos then
+			updateMarkerAt(toViewportPoint(activeTouchPos))
+		elseif UserInputService.MouseEnabled then
+			updateMarkerAt(UserInputService:GetMouseLocation())
+		else
+			hideMarker()
+		end
+	end)
 
 	task.spawn(function()
 		local plotsFolder = Workspace:WaitForChild("Plots")
@@ -495,13 +706,8 @@ function PlotController.Start()
 
 	task.spawn(function()
 		while true do
-			task.wait(TICK_SECONDS)
-			for slotIndex in slotStates do
-				local entry = slotEntries[slotIndex]
-				if entry then
-					updateSlotVisual(entry)
-				end
-			end
+			task.wait(0.5)
+			updateHarvestAllButton()
 		end
 	end)
 end
