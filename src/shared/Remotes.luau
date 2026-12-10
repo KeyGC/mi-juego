@@ -6,9 +6,9 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 
 local NAMES = {
-	-- PlantSeed(cropId: string, slotIndex: number)
+	-- PlantSeed(cropId: string, x: number, z: number) en coordenadas locales de la parcela.
 	"PlantSeed",
-	-- HarvestCrop(slotIndex: number)
+	-- HarvestCrop(plantId: number)
 	"HarvestCrop",
 	-- SellHarvest()
 	"SellHarvest",
@@ -18,7 +18,7 @@ local NAMES = {
 	"DonateToTurtle",
 	-- StatsChanged(coins: number, seeds: tabla, harvest: tabla)
 	"StatsChanged",
-	-- PlotChanged(slotIndex: number, cropId: string?, plantedAt: number?)
+	-- PlotChanged(plantId: number, cropId: string?, plantedAt: number?); cropId nil indica que desaparecio.
 	"PlotChanged",
 	-- TurtleChanged(food: number, goal: number, biome: number)
 	"TurtleChanged",
